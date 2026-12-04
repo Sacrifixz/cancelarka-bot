@@ -834,11 +834,10 @@ async function finishGiveaway(g, reason) {
     ]).catch((e) => console.error(e.message));
 
     const congrats = [
-      { slot: "trophy" }, " Итоги розыгрыша «", g.title, "»\n\n",
-      "Победитель: ", g.winner.first_name,
-      g.winner.username ? " (@" + g.winner.username + ")" : "", "\n\n",
-      { slot: "fire" }, " Поздравляем! Организатор свяжется лично."
-    ];
+    { slot: "trophy" }, " Итоги розыгрыша «", g.title, "»\n\n",
+    "Победители были автоматически определены!\n\nДля получения награды просьба связаться: @cancelarity", "\n\n",
+    { slot: "fire" }, " Поздравляем! Организатор свяжется лично."
+];
 
     for (const p of g.posts.filter((x) => x.kind === "channel")) {
       await sendRich(p.chat_id, congrats).catch((e) => console.error(e.message));
