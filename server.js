@@ -449,15 +449,25 @@ bot.command("cancel", adminOnly(async (ctx) => {
   await ctx.reply("Создание розыгрыша отменено.");
 }));
 
-bot.on("message:text", async (ctx) => {
-  if (!isAdmin(ctx)) return;
-  const text = ctx.message.text.trim();
-  if (text.startsWith("/")) return;
+bot.on("message:text", async (ctx, next) => {
+  // Если это команда — сразу передаём дальше, мастер её не трогает.
+  const text = (ctx.message && ctx.message.text ? ctx.message.text : "").trim();
+  if (text.startsWith("/")) return await next();
 
-  const w = wizard.get(ctx.from.id);
-  if (!w) return;
+  // Мастер доступен только админу; остальным просто передаём дальше.
+  if (!isAdmin(ctx)) return await next();
 
-  if (w.step === "title") {
+  let w = null;
+  try {
+    w = wizard.get(ctx.from.id);
+  } catch (e) {
+    w = null;
+  }
+
+  // Нет активного шага — не мешаем другим обработчикам.
+  if (!w) return await next();
+
+  try {
     if (!text) return ctx.reply("Название не может быть пустым. Попробуй ещё раз:");
     w.draft.title = text.slice(0, 200);
     w.step = "description";
@@ -516,6 +526,10 @@ bot.on("message:text", async (ctx) => {
         `Публикация:\n/publish_channel @твой_канал — пост в канал\n/publish — пост сюда, для пересылки вручную`
     );
     return;
+  }
+  } catch (e) {
+    console.error("Wizard error:", e);
+    await ctx.reply("Ошибка на этом шаге: " + (e.message || "неизвестно") + "\nНачни заново: /new").catch(() => {});
   }
 });
 
