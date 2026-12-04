@@ -12,4 +12,4 @@ jobs:
       - name: Ping health endpoint
         run: |
           curl -sS -m 90 --retry 3 --retry-delay 20 \
-            "https://REPLACE-ME.onrender.com/health" || true
+            "https://cancelarka-bot.onrender.com/health" || true
