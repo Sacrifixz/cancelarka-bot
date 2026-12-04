@@ -702,7 +702,31 @@ const HELP =
   "/setcount N — изменить витринное число\n" +
   "/end — завершить розыгрыш\n" +
   "/help — эта справка";
+bot.command("diag", adminOnly(async (ctx) => {
+  const all = Object.values(db.giveaways || {});
+  const active = all.filter((g) => g.status === "active");
 
+  let appUrlOk = false;
+  try {
+    const u = new URL(APP_URL);
+    appUrlOk = u.protocol === "https:";
+  } catch (e) {
+    appUrlOk = false;
+  }
+
+  await ctx.reply(
+    "Диагностика Cancelarka:\n\n" +
+    "Бот: @" + (botUsername || "НЕ ОПРЕДЕЛЁН") + "\n" +
+    "ADMIN_ID: " + ADMIN_ID + "\n" +
+    "APP_URL: " + (APP_URL || "ПУСТО") + "\n" +
+    "APP_URL правильный: " + (appUrlOk ? "да" : "НЕТ") + "\n" +
+    "DATABASE_URL есть: " + (DATABASE_URL ? "да" : "нет") + "\n\n" +
+    "Всего розыгрышей: " + all.length + "\n" +
+    "Активных розыгрышей: " + active.length + "\n\n" +
+    "Если активных 0 — /publish, /setcount и /end будут молчать/не работать.\n" +
+    "Создай новый тест: /new, срок поставь 2 часа."
+  );
+}));
 bot.command("start", async (ctx) => {
   if (isAdmin(ctx)) {
     await ctx.reply("Привет! Я бот честных розыгрышей Cancelarka.\n\n" + HELP);
