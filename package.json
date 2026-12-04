@@ -1,6 +1,6 @@
 {
   "name": "cancelarka-giveaway-bot",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Telegram-бот честных розыгрышей с Mini App",
   "main": "server.js",
@@ -9,10 +9,10 @@
     "start": "node server.js"
   },
   "engines": {
-    "node": ">=20.0.0 <23.0.0"
+    "node": ">=20.0.0 <25.0.0"
   },
   "dependencies": {
-    "grammy": "1.30.0",
+    "grammy": "1.48.0",
     "pg": "8.13.1"
   }
 }
