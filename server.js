@@ -530,34 +530,92 @@ function activeGiveaway() {
 
 bot.command("publish_channel", adminOnly(async (ctx) => {
   const channel = ctx.match && String(ctx.match).trim();
-  if (!channel) return ctx.reply("Формат: /publish_channel @username_канала");
+
+  if (!channel) {
+    return ctx.reply("Формат: /publish_channel @username_канала");
+  }
 
   const g = activeGiveaway();
-  if (!g) return ctx.reply("Нет активного розыгрыша. Создай его командой /new");
 
-  const msg = await bot.api.sendMessage(channel, postText(g), {
-    reply_markup: channelKeyboard(g)
-  });
+  if (!g) {
+    return ctx.reply("Нет активного розыгрыша. Создай новый через /new. На сроке поставь 2 часа.");
+  }
 
-  g.posts.push({ chat_id: channel, message_id: msg.message_id, kind: "channel" });
-  save();
+  if (!botUsername) {
+    return ctx.reply("Бот ещё не определил свой username. Проверь BOT_TOKEN в Render → Environment.");
+  }
 
-  await ctx.reply(
-    `Опубликовано в ${channel}.\n\n` +
-      `Важно: Telegram не разрешает web_app-кнопки в каналах, поэтому там стоит рабочая кнопка-ссылка, ` +
-      `которая открывает то же Mini App.\n\nID розыгрыша: ${g.id}`
-  );
+  try {
+    const msg = await bot.api.sendMessage(channel, postText(g), {
+      reply_markup: channelKeyboard(g)
+    });
+
+    g.posts.push({
+      chat_id: channel,
+      message_id: msg.message_id,
+      kind: "channel"
+    });
+
+    save();
+
+    await ctx.reply(
+      "Готово! Пост опубликован в канал " + channel + ".\n\n" +
+      "ID розыгрыша: " + g.id + "\n" +
+      "Ссылка Mini App: " + directLink(g.id)
+    );
+  } catch (e) {
+    const reason = e.description || e.message || "неизвестная ошибка";
+
+    await ctx.reply(
+      "Не смог опубликовать пост в канал.\n\n" +
+      "Причина Telegram: " + reason + "\n\n" +
+      "Проверь:\n" +
+      "1. Бот добавлен админом в канал.\n" +
+      "2. У бота есть право Post Messages.\n" +
+      "3. Username канала написан правильно, например @myneuralcreate.\n" +
+      "4. APP_URL в Render правильный."
+    );
+  }
 }));
 
 bot.command("publish", adminOnly(async (ctx) => {
   const g = activeGiveaway();
-  if (!g) return ctx.reply("Нет активного розыгрыша. Создай его командой /new");
 
-  const msg = await ctx.reply(postText(g), { reply_markup: privateKeyboard(g) });
-  g.posts.push({ chat_id: ctx.chat.id, message_id: msg.message_id, kind: "private" });
-  save();
+  if (!g) {
+    return ctx.reply("Нет активного розыгрыша. Создай новый через /new. На сроке поставь 2 часа.");
+  }
 
-  await ctx.reply("Пост выше можно переслать в личку. В канале используй /publish_channel @канал");
+  try {
+    const msg = await ctx.reply(postText(g), {
+      reply_markup: privateKeyboard(g)
+    });
+
+    g.posts.push({
+      chat_id: ctx.chat.id,
+      message_id: msg.message_id,
+      kind: "private"
+    });
+
+    save();
+
+    await ctx.reply(
+      "Готово! Пост выше можно переслать вручную.\n\n" +
+      "Для канала используй:\n" +
+      "/publish_channel @myneuralcreate"
+    );
+  } catch (e) {
+    const reason = e.description || e.message || "неизвестная ошибка";
+
+    await ctx.reply(
+      "Не смог сделать пост в личку.\n\n" +
+      "Причина Telegram: " + reason + "\n\n" +
+      "Чаще всего проблема в APP_URL.\n" +
+      "Проверь Render → Environment → APP_URL.\n\n" +
+      "Должно быть так:\n" +
+      "https://твой-логин.github.io/cancelarka-app\n\n" +
+      "Без слэша в конце."
+    );
+  }
 }));
 
 /* ================================================================
