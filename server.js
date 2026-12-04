@@ -2,7 +2,6 @@
 
 /* ================================================================
    БЛОК 1. ЗАВИСИМОСТИ И ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ
-   Секреты только из env. Никаких токенов в коде и в HTML.
    ================================================================ */
 const http = require("node:http");
 const fs = require("node:fs");
@@ -24,14 +23,13 @@ if (!BOT_TOKEN || !Number.isFinite(ADMIN_ID) || ADMIN_ID <= 0 || !APP_URL) {
 }
 
 const DB_FILE = path.join(process.cwd(), "db.json");
-const AUTH_MAX_AGE_SEC = 3600; // initData не старше 1 часа
+const AUTH_MAX_AGE_SEC = 3600;
 
 /* ================================================================
-   БЛОК 2. ХРАНИЛИЩЕ: db.json + ОБЛАЧНАЯ КОПИЯ В SUPABASE
-   На Render Free локальный файл стирается при перезапуске,
-   поэтому состояние дублируется в Postgres.
+   БЛОК 2. ХРАНИЛИЩЕ
+   db.json + облачная копия в Supabase (Render Free стирает файлы).
    ================================================================ */
-const emptyDb = () => ({ giveaways: {}, seq: 1 });
+const emptyDb = () => ({ giveaways: {}, seq: 1, emoji: {} });
 let db = emptyDb();
 let saveTimer = null;
 let cloudReady = false;
@@ -46,18 +44,21 @@ const pool = DATABASE_URL
     })
   : null;
 
-if (pool) {
-  pool.on("error", (err) => console.error("PG pool error:", err.message));
+if (pool) pool.on("error", (e) => console.error("PG pool error:", e.message));
+
+function normalizeDb(d) {
+  if (!d || typeof d !== "object") return emptyDb();
+  if (!d.giveaways) d.giveaways = {};
+  if (!d.seq) d.seq = 1;
+  if (!d.emoji) d.emoji = {};
+  return d;
 }
 
 function readLocal() {
   try {
-    if (fs.existsSync(DB_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(DB_FILE, "utf8"));
-      if (parsed && typeof parsed === "object" && parsed.giveaways) return parsed;
-    }
+    if (fs.existsSync(DB_FILE)) return normalizeDb(JSON.parse(fs.readFileSync(DB_FILE, "utf8")));
   } catch (e) {
-    console.error("Не удалось прочитать db.json:", e.message);
+    console.error("db.json read error:", e.message);
   }
   return null;
 }
@@ -66,7 +67,7 @@ function save() {
   try {
     fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), "utf8");
   } catch (e) {
-    console.error("Не удалось записать db.json:", e.message);
+    console.error("db.json write error:", e.message);
   }
   if (!pool || !cloudReady) return;
   if (saveTimer) clearTimeout(saveTimer);
@@ -85,7 +86,7 @@ async function initStorage() {
   if (local) db = local;
 
   if (!pool) {
-    console.log("DATABASE_URL не задан: работаем только на db.json.");
+    console.log("DATABASE_URL не задан: только db.json.");
     return;
   }
 
@@ -99,7 +100,7 @@ async function initStorage() {
 
   const res = await pool.query("SELECT data FROM bot_state WHERE id = 1");
   if (res.rows.length && res.rows[0].data && res.rows[0].data.giveaways) {
-    db = res.rows[0].data;
+    db = normalizeDb(res.rows[0].data);
     console.log("Состояние восстановлено из облака.");
   } else {
     save();
@@ -108,20 +109,22 @@ async function initStorage() {
 }
 
 /* ================================================================
-   БЛОК 3. БОТ И ПРОВЕРКА АДМИНА
+   БЛОК 3. БОТ, АДМИН, ОБЁРТКИ
    ================================================================ */
 const bot = new Bot(BOT_TOKEN);
 let botUsername = "";
+
+// Флаг: пробовали ли уже премиум-эмодзи и получили отказ.
+let premiumBlocked = false;
 
 function isAdmin(ctx) {
   return !!ctx.from && Number(ctx.from.id) === ADMIN_ID;
 }
 
 async function deny(ctx) {
-  await ctx.reply("Извини, эта команда только для организатора розыгрышей.").catch(() => {});
+  await ctx.reply("Эта команда только для организатора розыгрышей.").catch(() => {});
 }
 
-// Обёртка: проверка админа + перехват ошибок с ответом в чат.
 function adminOnly(handler) {
   return async (ctx) => {
     if (!isAdmin(ctx)) return deny(ctx);
@@ -129,22 +132,98 @@ function adminOnly(handler) {
       await handler(ctx);
     } catch (e) {
       console.error("Handler error:", e);
-      await ctx
-        .reply("Ошибка: " + (e.description || e.message || "неизвестная"))
-        .catch(() => {});
+      await ctx.reply("Ошибка: " + (e.description || e.message || "неизвестная")).catch(() => {});
     }
   };
 }
 
 /* ================================================================
-   БЛОК 4. ПРОВЕРКА ПОДПИСИ initData (HMAC-SHA256, WebAppData)
-   secret_key = HMAC_SHA256(bot_token, "WebAppData")
-   hash       = HMAC_SHA256(data_check_string, secret_key)
+   БЛОК 4. ПРЕМИУМ-ЭМОДЗИ
+   Слоты — какие эмодзи где ставить. Значения берём из db.emoji,
+   которые админ прислал боту и сохранил командой /emoji.
+   ================================================================ */
+const EMOJI_SLOTS = ["gift", "trophy", "fire", "star", "check", "clock"];
+
+// Запасной обычный эмодзи для каждого слота.
+const FALLBACK = {
+  gift: "🎁",
+  trophy: "🏆",
+  fire: "🔥",
+  star: "✨",
+  check: "✅",
+  clock: "⏳"
+};
+
+function slotEmoji(slot) {
+  const rec = db.emoji[slot];
+  return rec && rec.emoji ? rec.emoji : FALLBACK[slot] || "•";
+}
+
+// Длина строки в UTF-16 code units — именно так Telegram считает offset.
+function u16len(s) {
+  return Buffer.byteLength(String(s), "utf16le") / 2;
+}
+
+/* Собирает текст + entities для премиум-эмодзи.
+   parts: массив строк и объектов { slot: "gift" }.
+   Возвращает { text, entities }. */
+function buildRich(parts) {
+  let text = "";
+  const entities = [];
+
+  for (const p of parts) {
+    if (typeof p === "string") {
+      text += p;
+      continue;
+    }
+    const slot = p.slot;
+    const rec = db.emoji[slot];
+    const ch = slotEmoji(slot);
+    if (rec && rec.id) {
+      entities.push({
+        type: "custom_emoji",
+        offset: u16len(text),
+        length: u16len(ch),
+        custom_emoji_id: String(rec.id)
+      });
+    }
+    text += ch;
+  }
+  return { text, entities };
+}
+
+/* Универсальная отправка: сначала с премиум-эмодзи,
+   при отказе Telegram — то же сообщение обычными эмодзи.
+   Так пост в канал никогда не ломается. */
+async function sendRich(chatId, parts, extra) {
+  const rich = buildRich(parts);
+  const plain = buildRichPlain(parts);
+  const opts = Object.assign({}, extra || {});
+
+  if (rich.entities.length && !premiumBlocked) {
+    try {
+      return await bot.api.sendMessage(chatId, rich.text, Object.assign({}, opts, {
+        entities: rich.entities
+      }));
+    } catch (e) {
+      const d = String(e.description || e.message || "");
+      console.error("Premium emoji rejected:", d);
+      // Запоминаем отказ, чтобы не спамить запросами.
+      if (/custom emoji|CUSTOM_EMOJI|premium|PREMIUM/i.test(d)) premiumBlocked = true;
+    }
+  }
+  return await bot.api.sendMessage(chatId, plain, opts);
+}
+
+function buildRichPlain(parts) {
+  return parts.map((p) => (typeof p === "string" ? p : slotEmoji(p.slot))).join("");
+}
+
+/* ================================================================
+   БЛОК 5. ПРОВЕРКА ПОДПИСИ initData (HMAC-SHA256, WebAppData)
    ================================================================ */
 function verifyInitData(initData) {
-  if (!initData || typeof initData !== "string") {
-    return { ok: false, error: "no_initdata" };
-  }
+  if (!initData || typeof initData !== "string") return { ok: false, error: "no_initdata" };
 
   let params;
   try {
@@ -157,15 +236,14 @@ function verifyInitData(initData) {
   if (!hash) return { ok: false, error: "bad_signature" };
 
   const pairs = [];
-  for (const [key, value] of params.entries()) {
-    if (key === "hash") continue;
-    pairs.push(key + "=" + value);
+  for (const [k, v] of params.entries()) {
+    if (k === "hash") continue;
+    pairs.push(k + "=" + v);
   }
   pairs.sort();
-  const dataCheckString = pairs.join("\n");
 
   const secretKey = crypto.createHmac("sha256", "WebAppData").update(BOT_TOKEN).digest();
-  const computed = crypto.createHmac("sha256", secretKey).update(dataCheckString).digest("hex");
+  const computed = crypto.createHmac("sha256", secretKey).update(pairs.join("\n")).digest("hex");
 
   const a = Buffer.from(computed, "hex");
   const b = Buffer.from(hash, "hex");
@@ -191,15 +269,14 @@ function verifyInitData(initData) {
 }
 
 /* ================================================================
-   БЛОК 5. HTTP-СЕРВЕР НА node:http + CORS ДЛЯ GITHUB PAGES
+   БЛОК 6. HTTP-СЕРВЕР + CORS
    ================================================================ */
 const ALLOWED_ORIGIN_RE = /^https:\/\/[a-z0-9-]+\.github\.io$/i;
 
 function corsHeaders(req) {
   const origin = req.headers.origin || "";
-  const allow = ALLOWED_ORIGIN_RE.test(origin) ? origin : "*";
   return {
-    "Access-Control-Allow-Origin": allow,
+    "Access-Control-Allow-Origin": ALLOWED_ORIGIN_RE.test(origin) ? origin : "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
     "Access-Control-Max-Age": "86400",
@@ -235,8 +312,7 @@ function readBody(req, limit = 64 * 1024) {
   });
 }
 
-function publicGiveaway(g, joinedUserId) {
-  const joined = joinedUserId != null && g.participants.some((p) => p.id === joinedUserId);
+function publicGiveaway(g) {
   return {
     id: g.id,
     title: g.title,
@@ -248,16 +324,14 @@ function publicGiveaway(g, joinedUserId) {
     status: g.status,
     winner: g.winner
       ? { name: g.winner.first_name, username: g.winner.username || null }
-      : null,
-    joined
+      : null
   };
 }
 
 const rateMap = new Map();
 function rateLimited(key) {
   const now = Date.now();
-  const last = rateMap.get(key) || 0;
-  if (now - last < 1500) return true;
+  if (now - (rateMap.get(key) || 0) < 1500) return true;
   rateMap.set(key, now);
   if (rateMap.size > 5000) rateMap.clear();
   return false;
@@ -279,6 +353,7 @@ const server = http.createServer(async (req, res) => {
       service: "cancelarka",
       bot: botUsername || null,
       giveaways: Object.keys(db.giveaways).length,
+      premiumBlocked,
       time: Date.now()
     });
     return;
@@ -287,11 +362,8 @@ const server = http.createServer(async (req, res) => {
   if (route === "/api/giveaway" && req.method === "GET") {
     const id = String(url.searchParams.get("id") || "").trim();
     const g = db.giveaways[id];
-    if (!g) {
-      sendJson(req, res, 404, { ok: false, error: "not_found" });
-      return;
-    }
-    sendJson(req, res, 200, { ok: true, giveaway: publicGiveaway(g, null) });
+    if (!g) return sendJson(req, res, 404, { ok: false, error: "not_found" });
+    sendJson(req, res, 200, { ok: true, giveaway: publicGiveaway(g) });
     return;
   }
 
@@ -300,67 +372,56 @@ const server = http.createServer(async (req, res) => {
     try {
       payload = JSON.parse((await readBody(req)) || "{}");
     } catch (e) {
-      sendJson(req, res, 400, { ok: false, error: "server_error" });
-      return;
+      return sendJson(req, res, 400, { ok: false, error: "server_error" });
     }
 
     const gid = String(payload.gid || "").trim();
     const ip = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() || "local";
     if (rateLimited(ip + ":" + gid)) {
-      sendJson(req, res, 429, { ok: false, error: "rate_limited" });
-      return;
+      return sendJson(req, res, 429, { ok: false, error: "rate_limited" });
     }
 
     const check = verifyInitData(payload.initData);
-    if (!check.ok) {
-      sendJson(req, res, 401, { ok: false, error: check.error });
-      return;
-    }
+    if (!check.ok) return sendJson(req, res, 401, { ok: false, error: check.error });
 
     const g = db.giveaways[gid];
-    if (!g) {
-      sendJson(req, res, 404, { ok: false, error: "not_found" });
-      return;
-    }
-    if (g.status === "ended") {
-      sendJson(req, res, 409, { ok: false, error: "closed" });
-      return;
-    }
+    if (!g) return sendJson(req, res, 404, { ok: false, error: "not_found" });
+    if (g.status === "ended") return sendJson(req, res, 409, { ok: false, error: "closed" });
     if (g.deadline && Date.now() >= g.deadline) {
-      sendJson(req, res, 409, { ok: false, error: "expired" });
-      return;
+      return sendJson(req, res, 409, { ok: false, error: "expired" });
     }
 
     const u = check.user;
     if (g.participants.some((p) => p.id === u.id)) {
-      sendJson(req, res, 409, { ok: false, error: "already" });
-      return;
+      return sendJson(req, res, 409, { ok: false, error: "already" });
     }
 
-    const participant = {
+    g.participants.push({
       id: u.id,
       first_name: u.first_name || "Без имени",
       username: u.username || null,
       joinedAt: Date.now()
-    };
-    g.participants.push(participant);
+    });
+
+    // АВТОПРИБАВЛЕНИЕ ВИТРИНЫ: +1 за каждое реальное участие.
+    g.displayCount = Number(g.displayCount || 0) + 1;
     save();
 
     sendJson(req, res, 200, { ok: true, displayCount: g.displayCount, joined: true });
 
-    const uname = participant.username ? "@" + participant.username : "без юзернейма";
-    bot.api
-      .sendMessage(
-        ADMIN_ID,
-        "Новый участник!\n\n" +
-          "Розыгрыш: " + g.title + "\n" +
-          "Имя: " + participant.first_name + "\n" +
-          "Юзернейм: " + uname + "\n" +
-          "ID: " + participant.id + "\n\n" +
-          "Реально участников: " + g.participants.length + "\n" +
-          "На витрине: " + g.displayCount
-      )
-      .catch((e) => console.error("Notify admin error:", e.message));
+    // Обновляем кнопки во всех постах, чтобы число росло на глазах.
+    refreshButtons(g).catch((e) => console.error("refreshButtons:", e.message));
+
+    const uname = u.username ? "@" + u.username : "без юзернейма";
+    sendRich(ADMIN_ID, [
+      { slot: "check" }, " Новый участник!\n\n",
+      "Розыгрыш: ", g.title, "\n",
+      "Имя: ", u.first_name || "Без имени", "\n",
+      "Юзернейм: ", uname, "\n",
+      "ID: ", String(u.id), "\n\n",
+      "Реально участников: ", String(g.participants.length), "\n",
+      "На кнопке теперь: ", String(g.displayCount)
+    ]).catch((e) => console.error("notify:", e.message));
 
     return;
   }
@@ -369,8 +430,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 /* ================================================================
-   БЛОК 6. ССЫЛКИ И КНОПКИ MINI APP
-   В личке — web_app кнопка. В канале — URL на Direct Link.
+   БЛОК 7. ССЫЛКИ, КНОПКИ, ТЕКСТ ПОСТА
+   В тексте поста НЕТ числа участников — только на кнопке.
    ================================================================ */
 function appLink(gid) {
   return APP_URL + "/?g=" + encodeURIComponent(gid);
@@ -383,59 +444,77 @@ function directLink(gid) {
   return base + "?startapp=" + encodeURIComponent(gid);
 }
 
+function btnLabel(g) {
+  return "Участвовать! (" + g.displayCount + ")";
+}
+
+// Иконка на кнопке — премиум-эмодзи, если разрешено.
+function applyIcon(kb, slot) {
+  const rec = db.emoji[slot];
+  if (rec && rec.id && !premiumBlocked) {
+    try {
+      kb.icon(String(rec.id));
+    } catch (e) {
+      // Старая версия grammY или отказ — просто без иконки.
+    }
+  }
+  return kb;
+}
+
 function privateKeyboard(g) {
-  return new InlineKeyboard().webApp("Участвовать! (" + g.displayCount + ")", appLink(g.id));
+  const kb = new InlineKeyboard().webApp(btnLabel(g), appLink(g.id));
+  return applyIcon(kb, "fire");
 }
 
 function channelKeyboard(g) {
-  return new InlineKeyboard().url("Участвовать! (" + g.displayCount + ")", directLink(g.id));
+  const kb = new InlineKeyboard().url(btnLabel(g), directLink(g.id));
+  return applyIcon(kb, "fire");
 }
 
-// Запасной вариант для лички, если Telegram отклонил web_app.
-function fallbackKeyboard(g) {
-  return new InlineKeyboard().url("Участвовать! (" + g.displayCount + ")", directLink(g.id));
+// Перерисовка кнопок во всех постах розыгрыша.
+async function refreshButtons(g) {
+  for (const p of g.posts) {
+    try {
+      const kb = p.kind === "channel" ? channelKeyboard(g) : privateKeyboard(g);
+      await bot.api.editMessageReplyMarkup(p.chat_id, p.message_id, { reply_markup: kb });
+    } catch (e) {
+      const d = String(e.description || e.message || "");
+      if (/message is not modified/i.test(d)) continue;
+      console.error("edit button:", d);
+    }
+  }
 }
 
-function postText(g) {
+// Текст поста: без строки с числом участников.
+function postParts(g) {
   const prizes = g.prizes.map((p, i) => (i + 1) + ". " + p).join("\n");
   const term = g.deadline
-    ? "Итоги: " +
-      new Date(g.deadline).toLocaleString("ru-RU", { timeZone: "Europe/Moscow" }) +
-      " (МСК)"
-    : "Срок: без ограничения, до команды организатора";
-  return (
-    g.title + "\n\n" +
-    g.description + "\n\n" +
-    "Призы:\n" + prizes + "\n\n" +
-    term + "\n\n" +
-    "Участников: " + g.displayCount + "\n" +
-    "Победитель выбирается случайно среди реально зарегистрированных."
-  );
+    ? new Date(g.deadline).toLocaleString("ru-RU", { timeZone: "Europe/Moscow" }) + " (МСК)"
+    : "без ограничения, до команды организатора";
+
+  return [
+    { slot: "gift" }, " ", g.title, "\n\n",
+    g.description, "\n\n",
+    { slot: "trophy" }, " Призы:\n", prizes, "\n\n",
+    { slot: "clock" }, " Итоги: ", term, "\n\n",
+    { slot: "star" }, " Победитель выбирается криптографически случайно\nсреди реально зарегистрированных участников.\n\n",
+    "Жми кнопку ниже, чтобы войти в игру."
+  ];
 }
 
 /* ================================================================
-   БЛОК 7. ВЫБОР РОЗЫГРЫША ДЛЯ КОМАНД
-   Можно указать ID: /publish g2
-   Без ID берём последний активный, иначе просто последний.
+   БЛОК 8. ВЫБОР РОЗЫГРЫША
    ================================================================ */
 function pickGiveaway(arg) {
   const id = String(arg || "").trim();
   if (id && db.giveaways[id]) return db.giveaways[id];
-
   const all = Object.values(db.giveaways).sort((a, b) => b.createdAt - a.createdAt);
   if (!all.length) return null;
   return all.find((g) => g.status === "active") || all[0];
 }
 
-function activeGiveaway() {
-  const list = Object.values(db.giveaways)
-    .filter((g) => g.status === "active")
-    .sort((a, b) => b.createdAt - a.createdAt);
-  return list[0] || null;
-}
-
 /* ================================================================
-   БЛОК 8. ПОШАГОВЫЙ МАСТЕР СОЗДАНИЯ (/new)
+   БЛОК 9. МАСТЕР СОЗДАНИЯ
    ================================================================ */
 const wizard = new Map();
 
@@ -444,13 +523,14 @@ const STEP_PROMPTS = {
   description: "Шаг 2/5. Введи описание (условия, детали):",
   prizes: "Шаг 3/5. Введи призы — каждый с новой строки:",
   displayCount:
-    "Шаг 4/5. Введи ОТОБРАЖАЕМОЕ число участников на кнопке (например 68).\n" +
-    "Реальное число хранится отдельно и видно только тебе.",
+    "Шаг 4/5. Стартовое число на кнопке (например 89).\n" +
+    "Оно будет само расти на +1 при каждой реальной заявке.\n" +
+    "В тексте поста числа не будет — только на кнопке.",
   hours:
-    "Шаг 5/5. Введи срок в часах.\n" +
-    "0 = без срока.\n" +
-    "2 = два часа.\n" +
-    "0.083 = примерно 5 минут (для теста)."
+    "Шаг 5/5. Срок в часах.\n" +
+    "0 = без срока\n" +
+    "2 = два часа\n" +
+    "0.083 = примерно 5 минут"
 };
 
 function askStep(ctx, step) {
@@ -468,22 +548,22 @@ bot.command("cancel", adminOnly(async (ctx) => {
 }));
 
 /* ================================================================
-   БЛОК 9. СПРАВКА И ДИАГНОСТИКА
-   Зарегистрированы ДО обработчика текста.
+   БЛОК 10. СПРАВКА, ДИАГНОСТИКА, ЭМОДЗИ
    ================================================================ */
 const HELP =
   "Команды организатора:\n\n" +
-  "/new — создать розыгрыш пошагово\n" +
+  "/new — создать розыгрыш\n" +
   "/cancel — отменить создание\n" +
-  "/publish — пост сюда (можно переслать)\n" +
+  "/publish — пост сюда\n" +
   "/publish_channel @канал — пост в канал\n" +
   "/list — реальные участники\n" +
-  "/stats — реальное число против витрины\n" +
-  "/setcount N — изменить витринное число\n" +
+  "/stats — реальное число против кнопки\n" +
+  "/setcount N — задать число на кнопке\n" +
   "/end — завершить розыгрыш\n" +
   "/link — ссылка на Mini App\n" +
+  "/emoji — премиум-эмодзи\n" +
   "/diag — диагностика\n" +
-  "/help — эта справка\n\n" +
+  "/help — справка\n\n" +
   "Можно указывать ID: /publish g2, /end g2";
 
 bot.command("start", async (ctx) => {
@@ -492,7 +572,7 @@ bot.command("start", async (ctx) => {
   } else {
     await ctx.reply(
       "Привет! Я провожу честные розыгрыши.\n\n" +
-      "Чтобы участвовать, открой пост в канале организатора и нажми кнопку «Участвовать»."
+      "Открой пост в канале организатора и нажми кнопку «Участвовать»."
     );
   }
 });
@@ -505,28 +585,24 @@ bot.command("help", async (ctx) => {
 bot.command("diag", adminOnly(async (ctx) => {
   const all = Object.values(db.giveaways || {});
   const active = all.filter((g) => g.status === "active");
-
   let urlOk = false;
   try {
     urlOk = new URL(APP_URL).protocol === "https:";
-  } catch (e) {
-    urlOk = false;
-  }
-
+  } catch (e) {}
   const g = pickGiveaway("");
+  const slots = EMOJI_SLOTS.map((s) => s + ": " + (db.emoji[s] ? "задан" : "нет")).join("\n");
 
   await ctx.reply(
     "Диагностика:\n\n" +
     "Бот: @" + (botUsername || "НЕ ОПРЕДЕЛЁН") + "\n" +
-    "ADMIN_ID: " + ADMIN_ID + "\n" +
     "APP_URL: " + APP_URL + "\n" +
     "URL корректный: " + (urlOk ? "да" : "НЕТ") + "\n" +
     "База подключена: " + (cloudReady ? "да" : "нет") + "\n" +
-    "Короткое имя Mini App: " + (APP_SHORT_NAME || "не задано (это нормально)") + "\n\n" +
+    "Премиум-эмодзи заблокированы: " + (premiumBlocked ? "да" : "нет") + "\n\n" +
     "Всего розыгрышей: " + all.length + "\n" +
     "Активных: " + active.length + "\n" +
-    "Текущий для команд: " + (g ? g.id + " (" + g.status + ")" : "нет") + "\n\n" +
-    "Ссылка: " + (g && botUsername ? directLink(g.id) : "—")
+    "Текущий: " + (g ? g.id + " (" + g.status + ")" : "нет") + "\n\n" +
+    "Слоты эмодзи:\n" + slots
   );
 }));
 
@@ -536,52 +612,96 @@ bot.command("link", adminOnly(async (ctx) => {
   await ctx.reply(
     "Розыгрыш: " + g.title + "\nID: " + g.id + "\n\n" +
     "Прямая ссылка Mini App:\n" + appLink(g.id) + "\n\n" +
-    "Ссылка для канала:\n" + (botUsername ? directLink(g.id) : "бот ещё не определил username")
+    "Ссылка для канала:\n" + (botUsername ? directLink(g.id) : "username не определён")
+  );
+}));
+
+/* Команда /emoji: показать сохранённые ID и инструкцию.
+   Новые эмодзи запоминаются автоматически, когда админ их присылает. */
+bot.command("emoji", adminOnly(async (ctx) => {
+  const arg = String(ctx.match || "").trim();
+
+  // /emoji reset — сбросить все
+  if (arg === "reset") {
+    db.emoji = {};
+    premiumBlocked = false;
+    save();
+    return ctx.reply("Все премиум-эмодзи сброшены. Пришли новые сообщения с эмодзи.");
+  }
+
+  const lines = EMOJI_SLOTS.map((s) => {
+    const r = db.emoji[s];
+    return s + ": " + (r ? r.emoji + " (id " + r.id + ")" : "не задан → " + FALLBACK[s]);
+  }).join("\n");
+
+  await ctx.reply(
+    "Премиум-эмодзи\n\n" + lines + "\n\n" +
+    "Как задать:\n" +
+    "1. Пришли мне сообщение с нужными премиум-эмодзи.\n" +
+    "2. Я запомню их по порядку в слоты:\n" +
+    EMOJI_SLOTS.join(", ") + "\n\n" +
+    "Например пришли 6 эмодзи подряд — они займут все слоты.\n\n" +
+    "Важно: в КАНАЛ премиум-эмодзи Telegram не пускает.\n" +
+    "Там будут обычные. В личке — твои премиум.\n\n" +
+    "/emoji reset — начать заново"
   );
 }));
 
 /* ================================================================
-   БЛОК 10. ПУБЛИКАЦИЯ
-   Всегда отвечает: либо постом, либо точной причиной ошибки.
+   БЛОК 11. ПУБЛИКАЦИЯ
    ================================================================ */
 bot.command("publish", adminOnly(async (ctx) => {
   const g = pickGiveaway(ctx.match);
   if (!g) return ctx.reply("Розыгрышей пока нет. Создай через /new");
 
   try {
-    if (new URL(appLink(g.id)).protocol !== "https:") throw new Error("bad url");
+    if (new URL(appLink(g.id)).protocol !== "https:") throw new Error("bad");
   } catch (e) {
     return ctx.reply(
-      "Переменная APP_URL задана неверно.\nСейчас: " + APP_URL + "\n\n" +
-      "Исправь в Render → Environment. Пример:\n" +
-      "https://твой-логин.github.io/cancelarka-app"
+      "APP_URL задан неверно.\nСейчас: " + APP_URL + "\n\n" +
+      "Исправь в Render → Environment:\nhttps://твой-логин.github.io/cancelarka-app"
     );
   }
 
-  let msg = null;
-  let usedFallback = false;
+  const parts = postParts(g);
+  const rich = buildRich(parts);
+  const plain = buildRichPlain(parts);
 
-  try {
-    msg = await ctx.reply(postText(g), { reply_markup: privateKeyboard(g) });
-  } catch (e) {
-    console.error("web_app button failed:", e.description || e.message);
+  let msg = null;
+  let note = "";
+
+  // Пробуем премиум + web_app, затем премиум + url, затем обычные.
+  const attempts = [];
+  if (rich.entities.length && !premiumBlocked) {
+    attempts.push({ text: rich.text, entities: rich.entities, kb: privateKeyboard(g) });
+    attempts.push({ text: rich.text, entities: rich.entities, kb: channelKeyboard(g) });
+  }
+  attempts.push({ text: plain, entities: undefined, kb: privateKeyboard(g) });
+  attempts.push({ text: plain, entities: undefined, kb: channelKeyboard(g) });
+
+  for (let i = 0; i < attempts.length; i++) {
+    const a = attempts[i];
     try {
-      msg = await ctx.reply(postText(g), { reply_markup: fallbackKeyboard(g) });
-      usedFallback = true;
-    } catch (e2) {
-      return ctx.reply(
-        "Не смог отправить пост.\n\nПричина Telegram: " +
-        (e2.description || e2.message || "неизвестно")
-      );
+      const opts = { reply_markup: a.kb };
+      if (a.entities) opts.entities = a.entities;
+      msg = await ctx.reply(a.text, opts);
+      if (i % 2 === 1) note = "Использована кнопка-ссылка вместо web_app.\n";
+      break;
+    } catch (e) {
+      const d = String(e.description || e.message || "");
+      console.error("publish attempt failed:", d);
+      if (/custom emoji|premium/i.test(d)) premiumBlocked = true;
     }
   }
+
+  if (!msg) return ctx.reply("Не смог отправить пост. Проверь APP_URL и логи Render.");
 
   g.posts.push({ chat_id: ctx.chat.id, message_id: msg.message_id, kind: "private" });
   save();
 
   await ctx.reply(
-    "Пост отправлен выше, его можно переслать.\n" +
-    (usedFallback ? "Использована кнопка-ссылка вместо web_app.\n" : "") +
+    "Пост отправлен выше.\n" + note +
+    "Число участников только на кнопке и растёт само.\n\n" +
     "Для канала: /publish_channel @твой_канал"
   );
 }));
@@ -590,63 +710,76 @@ bot.command("publish_channel", adminOnly(async (ctx) => {
   const raw = String(ctx.match || "").trim();
   if (!raw) return ctx.reply("Формат: /publish_channel @username_канала");
 
-  // Поддержка формы "/publish_channel @канал g2"
   const parts = raw.split(/\s+/);
   const channel = parts[0];
-  const maybeId = parts[1] || "";
+  const g = pickGiveaway(parts[1] || "");
 
-  const g = pickGiveaway(maybeId);
   if (!g) return ctx.reply("Розыгрышей пока нет. Создай через /new");
+  if (!botUsername) return ctx.reply("Бот не определил username. Проверь BOT_TOKEN.");
 
-  if (!botUsername) {
-    return ctx.reply("Бот не определил свой username. Проверь BOT_TOKEN в Render → Environment.");
+  const body = postParts(g);
+  const rich = buildRich(body);
+  const plain = buildRichPlain(body);
+
+  let msg = null;
+  let usedPlain = false;
+
+  if (rich.entities.length && !premiumBlocked) {
+    try {
+      msg = await bot.api.sendMessage(channel, rich.text, {
+        entities: rich.entities,
+        reply_markup: channelKeyboard(g)
+      });
+    } catch (e) {
+      const d = String(e.description || e.message || "");
+      console.error("channel premium failed:", d);
+      if (/custom emoji|premium/i.test(d)) premiumBlocked = true;
+    }
   }
 
-  try {
-    const msg = await bot.api.sendMessage(channel, postText(g), {
-      reply_markup: channelKeyboard(g)
-    });
-
-    g.posts.push({ chat_id: channel, message_id: msg.message_id, kind: "channel" });
-    save();
-
-    await ctx.reply(
-      "Опубликовано в " + channel + "\nID розыгрыша: " + g.id + "\n\n" +
-      "Ссылка кнопки: " + directLink(g.id)
-    );
-  } catch (e) {
-    const reason = e.description || e.message || "неизвестно";
-    await ctx.reply(
-      "Не смог опубликовать в канал.\n\nПричина Telegram: " + reason + "\n\n" +
-      "Проверь:\n" +
-      "1. Бот добавлен админом в " + channel + "\n" +
-      "2. Включено право Post Messages\n" +
-      "3. Username канала написан верно, с @\n" +
-      "4. Канал публичный"
-    );
+  if (!msg) {
+    usedPlain = true;
+    try {
+      msg = await bot.api.sendMessage(channel, plain, { reply_markup: channelKeyboard(g) });
+    } catch (e) {
+      return ctx.reply(
+        "Не смог опубликовать в канал.\n\nПричина Telegram: " +
+        (e.description || e.message || "неизвестно") + "\n\n" +
+        "Проверь:\n" +
+        "1. Бот админ в " + channel + "\n" +
+        "2. Право Post Messages включено\n" +
+        "3. Username канала верный, с @"
+      );
+    }
   }
+
+  g.posts.push({ chat_id: channel, message_id: msg.message_id, kind: "channel" });
+  save();
+
+  await ctx.reply(
+    "Опубликовано в " + channel + "\nID: " + g.id + "\n" +
+    (usedPlain ? "Премиум-эмодзи в канал Telegram не пускает — поставил обычные.\n" : "") +
+    "\nСсылка кнопки: " + directLink(g.id)
+  );
 }));
 
 /* ================================================================
-   БЛОК 11. СПИСОК УЧАСТНИКОВ И СТАТИСТИКА
+   БЛОК 12. СПИСКИ И СТАТИСТИКА
    ================================================================ */
 bot.command("list", adminOnly(async (ctx) => {
   const g = pickGiveaway(ctx.match);
   if (!g) return ctx.reply("Розыгрышей пока нет.");
-
-  if (!g.participants.length) {
-    return ctx.reply("«" + g.title + "»: реальных участников пока 0.");
-  }
+  if (!g.participants.length) return ctx.reply("«" + g.title + "»: реальных участников пока 0.");
 
   const lines = g.participants.map((p, i) => {
-    const uname = p.username ? "@" + p.username : "—";
-    return (i + 1) + ". " + p.first_name + " | " + uname + " | " + p.id;
+    const un = p.username ? "@" + p.username : "—";
+    return (i + 1) + ". " + p.first_name + " | " + un + " | " + p.id;
   });
 
   for (let i = 0; i < lines.length; i += 40) {
-    const chunk = lines.slice(i, i + 40).join("\n");
     await ctx.reply(
-      "«" + g.title + "» — участники " + (i + 1) + "–" + Math.min(i + 40, lines.length) + ":\n\n" + chunk
+      "«" + g.title + "» — участники " + (i + 1) + "–" + Math.min(i + 40, lines.length) +
+      ":\n\n" + lines.slice(i, i + 40).join("\n")
     );
   }
 }));
@@ -655,14 +788,11 @@ bot.command("stats", adminOnly(async (ctx) => {
   const list = Object.values(db.giveaways).sort((a, b) => b.createdAt - a.createdAt);
   if (!list.length) return ctx.reply("Розыгрышей пока нет.");
 
-  const text = list
-    .slice(0, 10)
-    .map((g) => {
-      const st = g.status === "active" ? "идёт" : "завершён";
-      return "• " + g.title + " (" + g.id + ")\n  реально: " + g.participants.length +
-        " | витрина: " + g.displayCount + " | " + st;
-    })
-    .join("\n\n");
+  const text = list.slice(0, 10).map((g) => {
+    const st = g.status === "active" ? "идёт" : "завершён";
+    return "• " + g.title + " (" + g.id + ")\n  реально: " + g.participants.length +
+      " | на кнопке: " + g.displayCount + " | " + st;
+  }).join("\n\n");
 
   await ctx.reply("Статистика:\n\n" + text);
 }));
@@ -676,65 +806,48 @@ bot.command("setcount", adminOnly(async (ctx) => {
 
   g.displayCount = Math.floor(n);
   save();
-
-  let updated = 0;
-  for (const p of g.posts) {
-    try {
-      const kb = p.kind === "channel" ? channelKeyboard(g) : privateKeyboard(g);
-      await bot.api.editMessageReplyMarkup(p.chat_id, p.message_id, { reply_markup: kb });
-      updated++;
-    } catch (e) {
-      console.error("Edit button error:", e.description || e.message);
-    }
-  }
-
-  await ctx.reply("Витринное число: " + g.displayCount + "\nОбновлено кнопок: " + updated);
+  await refreshButtons(g);
+  await ctx.reply("Число на кнопке: " + g.displayCount + "\nДальше будет расти само при заявках.");
 }));
 
 /* ================================================================
-   БЛОК 12. ЗАВЕРШЕНИЕ И ВЫБОР ПОБЕДИТЕЛЯ
+   БЛОК 13. ЗАВЕРШЕНИЕ И ПОБЕДИТЕЛЬ
    ================================================================ */
 async function finishGiveaway(g, reason) {
   if (g.status === "ended") return;
   g.status = "ended";
-
-  if (g.participants.length > 0) {
-    g.winner = g.participants[crypto.randomInt(0, g.participants.length)];
-  } else {
-    g.winner = null;
-  }
+  g.winner = g.participants.length
+    ? g.participants[crypto.randomInt(0, g.participants.length)]
+    : null;
   save();
 
   if (g.winner) {
-    const uname = g.winner.username ? "@" + g.winner.username : "без юзернейма";
-    await bot.api
-      .sendMessage(
-        ADMIN_ID,
-        "Итоги розыгрыша «" + g.title + "»\nПричина: " + reason + "\n\n" +
-        "Победитель: " + g.winner.first_name + "\n" +
-        "Юзернейм: " + uname + "\n" +
-        "ID: " + g.winner.id + "\n\n" +
-        "Реально участвовало: " + g.participants.length + "\n" +
-        "Витрина показывала: " + g.displayCount
-      )
-      .catch((e) => console.error(e.message));
+    const un = g.winner.username ? "@" + g.winner.username : "без юзернейма";
+    await sendRich(ADMIN_ID, [
+      { slot: "trophy" }, " Итоги розыгрыша «", g.title, "»\n",
+      "Причина: ", reason, "\n\n",
+      "Победитель: ", g.winner.first_name, "\n",
+      "Юзернейм: ", un, "\n",
+      "ID: ", String(g.winner.id), "\n\n",
+      "Реально участвовало: ", String(g.participants.length), "\n",
+      "На кнопке было: ", String(g.displayCount)
+    ]).catch((e) => console.error(e.message));
 
-    const congrats =
-      "Итоги розыгрыша «" + g.title + "»\n\n" +
-      "Победитель: " + g.winner.first_name +
-      (g.winner.username ? " (@" + g.winner.username + ")" : "") +
-      "\n\nПоздравляем! Организатор свяжется с победителем лично.";
+    const congrats = [
+      { slot: "trophy" }, " Итоги розыгрыша «", g.title, "»\n\n",
+      "Победитель: ", g.winner.first_name,
+      g.winner.username ? " (@" + g.winner.username + ")" : "", "\n\n",
+      { slot: "fire" }, " Поздравляем! Организатор свяжется лично."
+    ];
 
     for (const p of g.posts.filter((x) => x.kind === "channel")) {
-      await bot.api.sendMessage(p.chat_id, congrats).catch((e) => console.error(e.message));
+      await sendRich(p.chat_id, congrats).catch((e) => console.error(e.message));
     }
   } else {
-    await bot.api
-      .sendMessage(
-        ADMIN_ID,
-        "Розыгрыш «" + g.title + "» завершён (" + reason + "), но реальных участников не было. Победитель не выбран."
-      )
-      .catch((e) => console.error(e.message));
+    await sendRich(ADMIN_ID, [
+      { slot: "clock" }, " Розыгрыш «", g.title, "» завершён (", reason,
+      "), но реальных участников не было. Победитель не выбран."
+    ]).catch((e) => console.error(e.message));
   }
 }
 
@@ -743,89 +856,113 @@ bot.command("end", adminOnly(async (ctx) => {
   if (!g) return ctx.reply("Розыгрышей пока нет.");
   if (g.status === "ended") return ctx.reply("Этот розыгрыш уже завершён.");
   await finishGiveaway(g, "команда /end");
-  await ctx.reply("Розыгрыш завершён. Итоги отправлены выше.");
+  await ctx.reply("Розыгрыш завершён. Итоги выше.");
 }));
 
-// Авто-итоги по дедлайну: проверка каждые 30 секунд.
 setInterval(() => {
   const now = Date.now();
   for (const g of Object.values(db.giveaways)) {
     if (g.status === "active" && g.deadline && now >= g.deadline) {
-      finishGiveaway(g, "дедлайн").catch((e) => console.error("Auto finish:", e.message));
+      finishGiveaway(g, "дедлайн").catch((e) => console.error("auto finish:", e.message));
     }
   }
 }, 30000);
 
 /* ================================================================
-   БЛОК 13. ОБРАБОТЧИК ТЕКСТА ДЛЯ МАСТЕРА
-   ВАЖНО: стоит ПОСЛЕ всех команд и всегда вызывает next(),
-   если сообщение не относится к активному шагу мастера.
-   Именно из-за отсутствия next() раньше не работали команды ниже.
+   БЛОК 14. СБОР ПРЕМИУМ-ЭМОДЗИ ИЗ СООБЩЕНИЙ АДМИНА
+   Присылаешь эмодзи — они пишутся в слоты по порядку.
    ================================================================ */
 bot.on("message:text", async (ctx, next) => {
   const text = String(ctx.message?.text || "").trim();
-
-  // Команды пропускаем дальше — мастер их не трогает.
   if (text.startsWith("/")) return await next();
-
-  // Мастер только для админа.
   if (!isAdmin(ctx)) return await next();
 
-  const w = wizard.get(ctx.from.id);
+  // Сначала пробуем собрать премиум-эмодзи из сообщения.
+  const ents = (ctx.message.entities || []).filter((e) => e.type === "custom_emoji");
+  if (ents.length && !wizard.has(ctx.from.id)) {
+    const full = ctx.message.text;
+    let idx = 0;
+    const saved = [];
 
-  // Нет активного шага — не блокируем остальные обработчики.
+    for (const e of ents) {
+      if (idx >= EMOJI_SLOTS.length) break;
+      // Вырезаем эмодзи по UTF-16 offset/length.
+      const units = [];
+      for (const ch of full) {
+        units.push(ch);
+      }
+      // Пересчитываем позицию в символах JS.
+      let pos = 0;
+      let start = -1;
+      let end = -1;
+      for (const ch of units) {
+        const l = u16len(ch);
+        if (pos === e.offset) start = units.indexOf(ch, 0);
+        pos += l;
+      }
+      // Надёжнее: собираем через накопление.
+      let acc = 0;
+      let out = "";
+      for (const ch of units) {
+        const l = u16len(ch);
+        if (acc >= e.offset && acc < e.offset + e.length) out += ch;
+        acc += l;
+      }
+      const slot = EMOJI_SLOTS[idx++];
+      db.emoji[slot] = { id: String(e.custom_emoji_id), emoji: out || FALLBACK[slot] };
+      saved.push(slot + " → " + (out || FALLBACK[slot]));
+    }
+
+    premiumBlocked = false;
+    save();
+
+    return ctx.reply(
+      "Запомнил премиум-эмодзи:\n\n" + saved.join("\n") + "\n\n" +
+      "Они будут в личке. В канале Telegram их не пустит — там обычные.\n" +
+      "Проверить: /emoji"
+    );
+  }
+
+  const w = wizard.get(ctx.from.id);
   if (!w) return await next();
 
   try {
     if (w.step === "title") {
-      if (!text) {
-        await ctx.reply("Название не может быть пустым. Попробуй ещё раз:");
-        return;
-      }
+      if (!text) return ctx.reply("Название не может быть пустым:");
       w.draft.title = text.slice(0, 200);
       w.step = "description";
-      await askStep(ctx, "description");
-      return;
+      return askStep(ctx, "description");
     }
 
     if (w.step === "description") {
       w.draft.description = text.slice(0, 2000);
       w.step = "prizes";
-      await askStep(ctx, "prizes");
-      return;
+      return askStep(ctx, "prizes");
     }
 
     if (w.step === "prizes") {
       const prizes = text.split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 20);
-      if (!prizes.length) {
-        await ctx.reply("Нужен хотя бы один приз. Введи призы по строкам:");
-        return;
-      }
+      if (!prizes.length) return ctx.reply("Нужен хотя бы один приз:");
       w.draft.prizes = prizes;
       w.step = "displayCount";
-      await askStep(ctx, "displayCount");
-      return;
+      return askStep(ctx, "displayCount");
     }
 
     if (w.step === "displayCount") {
       const n = Number(text.replace(",", "."));
       if (!Number.isFinite(n) || n < 0 || n > 100000000) {
-        await ctx.reply("Нужно целое неотрицательное число, например 68. Попробуй ещё раз:");
-        return;
+        return ctx.reply("Нужно целое неотрицательное число, например 89:");
       }
       w.draft.displayCount = Math.floor(n);
       w.step = "hours";
-      await askStep(ctx, "hours");
-      return;
+      return askStep(ctx, "hours");
     }
 
     if (w.step === "hours") {
       const h = Number(text.replace(",", "."));
       if (!Number.isFinite(h) || h < 0 || h > 8760) {
-        await ctx.reply("Нужно число часов от 0 до 8760. Например 2 или 0.083:");
-        return;
+        return ctx.reply("Нужно число часов от 0 до 8760:");
       }
-
       const now = Date.now();
       const id = "g" + String(db.seq++);
       db.giveaways[id] = {
@@ -844,40 +981,27 @@ bot.on("message:text", async (ctx, next) => {
       save();
       wizard.delete(ctx.from.id);
 
-      await ctx.reply(
-        "Готово! Розыгрыш создан.\n\n" +
-        "ID: " + id + "\n" +
-        "Название: " + w.draft.title + "\n\n" +
-        "Публикация:\n" +
+      return ctx.reply(
+        "Готово! Розыгрыш создан.\n\nID: " + id + "\nНазвание: " + w.draft.title + "\n\n" +
         "/publish_channel @твой_канал — пост в канал\n" +
-        "/publish — пост сюда, для пересылки вручную\n" +
-        "/link — получить ссылку"
+        "/publish — пост сюда\n" +
+        "/link — ссылка"
       );
-      return;
     }
 
-    // Неизвестный шаг — сбрасываем мастер.
     wizard.delete(ctx.from.id);
     await ctx.reply("Что-то сбилось. Начни заново: /new");
   } catch (e) {
     console.error("Wizard error:", e);
     wizard.delete(ctx.from.id);
-    await ctx
-      .reply("Ошибка на этом шаге: " + (e.message || "неизвестно") + "\nНачни заново: /new")
-      .catch(() => {});
+    await ctx.reply("Ошибка шага: " + (e.message || "неизвестно") + "\nНачни заново: /new").catch(() => {});
   }
 });
 
-// Ответ на любые прочие сообщения — чтобы бот никогда не молчал.
 bot.on("message", async (ctx) => {
-  if (isAdmin(ctx)) {
-    await ctx.reply("Я понимаю только команды. Список: /help").catch(() => {});
-  }
+  if (isAdmin(ctx)) await ctx.reply("Я понимаю команды. Список: /help").catch(() => {});
 });
 
-/* ================================================================
-   БЛОК 14. ОБРАБОТКА ОШИБОК БОТА
-   ================================================================ */
 bot.catch((err) => {
   const e = err.error;
   if (e instanceof GrammyError) console.error("Grammy error:", e.description);
@@ -886,8 +1010,7 @@ bot.catch((err) => {
 });
 
 /* ================================================================
-   БЛОК 15. ЗАПУСК: СНАЧАЛА HTTP, ПОТОМ LONG POLLING
-   bot.start() не await-им, иначе HTTP-сервер не запустится.
+   БЛОК 15. ЗАПУСК
    ================================================================ */
 (async () => {
   try {
@@ -896,9 +1019,7 @@ bot.catch((err) => {
     console.error("Storage init failed:", e.message);
   }
 
-  server.listen(PORT, "0.0.0.0", () => {
-    console.log("HTTP сервер слушает порт " + PORT);
-  });
+  server.listen(PORT, "0.0.0.0", () => console.log("HTTP порт " + PORT));
 
   try {
     const me = await bot.api.getMe();
@@ -908,16 +1029,13 @@ bot.catch((err) => {
     console.error("getMe failed:", e.message);
   }
 
-  bot
-    .start({
-      onStart: () => console.log("Бот запущен и принимает сообщения."),
-      allowed_updates: ["message", "callback_query"]
-    })
-    .catch((e) => console.error("bot.start error:", e.message));
+  bot.start({
+    onStart: () => console.log("Бот запущен."),
+    allowed_updates: ["message", "callback_query"]
+  }).catch((e) => console.error("bot.start:", e.message));
 })();
 
 process.on("SIGTERM", () => {
-  console.log("SIGTERM: сохраняем состояние и выходим.");
   try {
     fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), "utf8");
   } catch (e) {}
