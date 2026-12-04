@@ -503,6 +503,197 @@ function postParts(g) {
 }
 
 /* ================================================================
+   БЛОК 7.5. МЕДИА НАД ТЕКСТОМ (фото / GIF / видео)
+   Новое: розыгрыш может иметь картинку, гифку или видео.
+   Храним file_id — Telegram отдаёт файл сам, сервер не качает.
+   Подпись к медиа ограничена 1024 символами, поэтому при
+   длинном тексте отправляем медиа отдельно, а текст следом.
+   ================================================================ */
+const CAPTION_LIMIT = 1024;
+
+// Слова, которыми можно пропустить шаг медиа.
+const SKIP_WORDS = ["-", "—", "пропустить", "skip", "нет", "no", "без медиа", "0"];
+
+function isSkip(text) {
+  return SKIP_WORDS.includes(String(text || "").trim().toLowerCase());
+}
+
+/* Определяем тип медиа из сообщения админа.
+   Возвращает { type, file_id } или null. */
+function detectMedia(msg) {
+  if (!msg) return null;
+
+  // Фото: берём самый крупный вариант.
+  if (Array.isArray(msg.photo) && msg.photo.length) {
+    let best = msg.photo[0];
+    for (const p of msg.photo) {
+      if ((p.file_size || 0) > (best.file_size || 0)) best = p;
+    }
+    return { type: "photo", file_id: best.file_id };
+  }
+
+  // GIF / анимация.
+  if (msg.animation && msg.animation.file_id) {
+    return { type: "animation", file_id: msg.animation.file_id };
+  }
+
+  // Видео.
+  if (msg.video && msg.video.file_id) {
+    return { type: "video", file_id: msg.video.file_id };
+  }
+
+  // Файл-документ: принимаем только картинки, гифки и видео.
+  if (msg.document && msg.document.file_id) {
+    const mime = String(msg.document.mime_type || "");
+    if (mime === "image/gif") return { type: "animation", file_id: msg.document.file_id };
+    if (mime.startsWith("image/")) return { type: "photo", file_id: msg.document.file_id };
+    if (mime.startsWith("video/")) return { type: "video", file_id: msg.document.file_id };
+    return null;
+  }
+
+  return null;
+}
+
+function mediaMethodName(type) {
+  if (type === "photo") return "sendPhoto";
+  if (type === "animation") return "sendAnimation";
+  if (type === "video") return "sendVideo";
+  return null;
+}
+
+function mediaLabel(type) {
+  if (type === "photo") return "Фото";
+  if (type === "animation") return "GIF";
+  if (type === "video") return "Видео";
+  return "Медиа";
+}
+
+/* Отправка одного медиа-сообщения.
+   caption может быть пустым — тогда медиа без подписи. */
+async function sendMedia(chatId, media, caption, entities, keyboard) {
+  const method = mediaMethodName(media.type);
+  if (!method) throw new Error("unknown media type");
+
+  const opts = {};
+  if (keyboard) opts.reply_markup = keyboard;
+  if (caption) {
+    opts.caption = caption;
+    if (entities && entities.length) opts.caption_entities = entities;
+  }
+  return await bot.api[method](chatId, media.file_id, opts);
+}
+
+/* ГЛАВНАЯ ФУНКЦИЯ ОТПРАВКИ ПОСТА.
+   Сама решает: медиа+подпись одним сообщением,
+   или медиа отдельно + текст с кнопкой.
+   kind: "private" | "channel" — определяет тип кнопки.
+   Возвращает { message_id, note }. */
+async function sendPost(chatId, g, kind) {
+  const parts = postParts(g);
+  const rich = buildRich(parts);
+  const plain = buildRichPlain(parts);
+  const media = g.media && g.media.file_id ? g.media : null;
+
+  // Кнопки: сначала «родная» для чата, потом запасная ссылка.
+  const kbPrimary = kind === "channel" ? channelKeyboard(g) : privateKeyboard(g);
+  const kbFallback = kind === "channel" ? channelKeyboard(g) : channelKeyboard(g);
+
+  let note = "";
+
+  /* ---------- ВАРИАНТ 1: БЕЗ МЕДИА (как было раньше) ---------- */
+  if (!media) {
+    const attempts = [];
+    if (rich.entities.length && !premiumBlocked) {
+      attempts.push({ text: rich.text, entities: rich.entities, kb: kbPrimary });
+      attempts.push({ text: rich.text, entities: rich.entities, kb: kbFallback });
+    }
+    attempts.push({ text: plain, entities: undefined, kb: kbPrimary });
+    attempts.push({ text: plain, entities: undefined, kb: kbFallback });
+
+    for (let i = 0; i < attempts.length; i++) {
+      const a = attempts[i];
+      try {
+        const opts = { reply_markup: a.kb };
+        if (a.entities) opts.entities = a.entities;
+        const msg = await bot.api.sendMessage(chatId, a.text, opts);
+        if (kind === "private" && i % 2 === 1) note += "Использована кнопка-ссылка вместо web_app.\n";
+        return { message_id: msg.message_id, note };
+      } catch (e) {
+        const d = String(e.description || e.message || "");
+        console.error("sendPost text attempt failed:", d);
+        if (/custom emoji|premium/i.test(d)) premiumBlocked = true;
+      }
+    }
+    throw new Error("Не удалось отправить текстовый пост");
+  }
+
+  /* ---------- ВАРИАНТ 2: МЕДИА + ПОДПИСЬ ОДНИМ ПОСТОМ ---------- */
+  const fitsRich = u16len(rich.text) <= CAPTION_LIMIT;
+  const fitsPlain = u16len(plain) <= CAPTION_LIMIT;
+
+  if (fitsPlain) {
+    const tries = [];
+    if (rich.entities.length && !premiumBlocked && fitsRich) {
+      tries.push({ cap: rich.text, ents: rich.entities, kb: kbPrimary });
+      tries.push({ cap: rich.text, ents: rich.entities, kb: kbFallback });
+    }
+    tries.push({ cap: plain, ents: undefined, kb: kbPrimary });
+    tries.push({ cap: plain, ents: undefined, kb: kbFallback });
+
+    for (let i = 0; i < tries.length; i++) {
+      const t = tries[i];
+      try {
+        const msg = await sendMedia(chatId, media, t.cap, t.ents, t.kb);
+        if (kind === "private" && i % 2 === 1) note += "Использована кнопка-ссылка вместо web_app.\n";
+        return { message_id: msg.message_id, note };
+      } catch (e) {
+        const d = String(e.description || e.message || "");
+        console.error("sendPost media+caption failed:", d);
+        if (/custom emoji|premium/i.test(d)) premiumBlocked = true;
+        // Если файл вдруг недоступен — выходим на текстовый запасной путь.
+        if (/wrong file identifier|file.*not found|MEDIA_CAPTION_TOO_LONG/i.test(d)) break;
+      }
+    }
+  } else {
+    note += "Текст длиннее лимита подписи — медиа отправлено отдельно.\n";
+  }
+
+  /* ---------- ВАРИАНТ 3: МЕДИА ОТДЕЛЬНО, ТЕКСТ С КНОПКОЙ СЛЕДОМ ---------- */
+  let mediaOk = false;
+  try {
+    await sendMedia(chatId, media, "", null, null);
+    mediaOk = true;
+  } catch (e) {
+    console.error("sendPost media alone failed:", e.description || e.message);
+    note += "Медиа отправить не удалось, публикую только текст.\n";
+  }
+
+  const attempts = [];
+  if (rich.entities.length && !premiumBlocked) {
+    attempts.push({ text: rich.text, entities: rich.entities, kb: kbPrimary });
+    attempts.push({ text: rich.text, entities: rich.entities, kb: kbFallback });
+  }
+  attempts.push({ text: plain, entities: undefined, kb: kbPrimary });
+  attempts.push({ text: plain, entities: undefined, kb: kbFallback });
+
+  for (let i = 0; i < attempts.length; i++) {
+    const a = attempts[i];
+    try {
+      const opts = { reply_markup: a.kb };
+      if (a.entities) opts.entities = a.entities;
+      const msg = await bot.api.sendMessage(chatId, a.text, opts);
+      if (kind === "private" && i % 2 === 1) note += "Использована кнопка-ссылка вместо web_app.\n";
+      return { message_id: msg.message_id, note, mediaSeparate: mediaOk };
+    } catch (e) {
+      const d = String(e.description || e.message || "");
+      console.error("sendPost split text failed:", d);
+      if (/custom emoji|premium/i.test(d)) premiumBlocked = true;
+    }
+  }
+  throw new Error("Не удалось отправить пост ни с медиа, ни текстом");
+}
+
+/* ================================================================
    БЛОК 8. ВЫБОР РОЗЫГРЫША
    ================================================================ */
 function pickGiveaway(arg) {
@@ -515,19 +706,29 @@ function pickGiveaway(arg) {
 
 /* ================================================================
    БЛОК 9. МАСТЕР СОЗДАНИЯ
+   Теперь 6 шагов: добавлен шаг медиа после призов.
    ================================================================ */
 const wizard = new Map();
 
 const STEP_PROMPTS = {
-  title: "Шаг 1/5. Введи название розыгрыша:",
-  description: "Шаг 2/5. Введи описание (условия, детали):",
-  prizes: "Шаг 3/5. Введи призы — каждый с новой строки:",
+  title: "Шаг 1/6. Введи название розыгрыша:",
+  description: "Шаг 2/6. Введи описание (условия, детали):",
+  prizes: "Шаг 3/6. Введи призы — каждый с новой строки:",
+  media:
+    "Шаг 4/6. Медиа над текстом (необязательно).\n\n" +
+    "Пришли ОДНО вложение:\n" +
+    "• фото\n" +
+    "• GIF\n" +
+    "• видео\n\n" +
+    "Оно будет сверху, текст под ним.\n\n" +
+    "Чтобы пропустить — напиши: -\n" +
+    "(или слово «пропустить»)",
   displayCount:
-    "Шаг 4/5. Стартовое число на кнопке (например 89).\n" +
+    "Шаг 5/6. Стартовое число на кнопке (например 89).\n" +
     "Оно будет само расти на +1 при каждой реальной заявке.\n" +
     "В тексте поста числа не будет — только на кнопке.",
   hours:
-    "Шаг 5/5. Срок в часах.\n" +
+    "Шаг 6/6. Срок в часах.\n" +
     "0 = без срока\n" +
     "2 = два часа\n" +
     "0.083 = примерно 5 минут"
@@ -601,7 +802,8 @@ bot.command("diag", adminOnly(async (ctx) => {
     "Премиум-эмодзи заблокированы: " + (premiumBlocked ? "да" : "нет") + "\n\n" +
     "Всего розыгрышей: " + all.length + "\n" +
     "Активных: " + active.length + "\n" +
-    "Текущий: " + (g ? g.id + " (" + g.status + ")" : "нет") + "\n\n" +
+    "Текущий: " + (g ? g.id + " (" + g.status + ")" : "нет") + "\n" +
+    "Медиа текущего: " + (g && g.media ? mediaLabel(g.media.type) : "нет") + "\n\n" +
     "Слоты эмодзи:\n" + slots
   );
 }));
@@ -649,6 +851,7 @@ bot.command("emoji", adminOnly(async (ctx) => {
 
 /* ================================================================
    БЛОК 11. ПУБЛИКАЦИЯ
+   Теперь использует sendPost() — с медиа или без.
    ================================================================ */
 bot.command("publish", adminOnly(async (ctx) => {
   const g = pickGiveaway(ctx.match);
@@ -663,44 +866,22 @@ bot.command("publish", adminOnly(async (ctx) => {
     );
   }
 
-  const parts = postParts(g);
-  const rich = buildRich(parts);
-  const plain = buildRichPlain(parts);
-
-  let msg = null;
-  let note = "";
-
-  // Пробуем премиум + web_app, затем премиум + url, затем обычные.
-  const attempts = [];
-  if (rich.entities.length && !premiumBlocked) {
-    attempts.push({ text: rich.text, entities: rich.entities, kb: privateKeyboard(g) });
-    attempts.push({ text: rich.text, entities: rich.entities, kb: channelKeyboard(g) });
-  }
-  attempts.push({ text: plain, entities: undefined, kb: privateKeyboard(g) });
-  attempts.push({ text: plain, entities: undefined, kb: channelKeyboard(g) });
-
-  for (let i = 0; i < attempts.length; i++) {
-    const a = attempts[i];
-    try {
-      const opts = { reply_markup: a.kb };
-      if (a.entities) opts.entities = a.entities;
-      msg = await ctx.reply(a.text, opts);
-      if (i % 2 === 1) note = "Использована кнопка-ссылка вместо web_app.\n";
-      break;
-    } catch (e) {
-      const d = String(e.description || e.message || "");
-      console.error("publish attempt failed:", d);
-      if (/custom emoji|premium/i.test(d)) premiumBlocked = true;
-    }
+  let res;
+  try {
+    res = await sendPost(ctx.chat.id, g, "private");
+  } catch (e) {
+    return ctx.reply(
+      "Не смог отправить пост.\n\nПричина: " + (e.description || e.message || "неизвестно") +
+      "\n\nПроверь APP_URL и логи Render."
+    );
   }
 
-  if (!msg) return ctx.reply("Не смог отправить пост. Проверь APP_URL и логи Render.");
-
-  g.posts.push({ chat_id: ctx.chat.id, message_id: msg.message_id, kind: "private" });
+  g.posts.push({ chat_id: ctx.chat.id, message_id: res.message_id, kind: "private" });
   save();
 
   await ctx.reply(
-    "Пост отправлен выше.\n" + note +
+    "Пост отправлен выше.\n" + (res.note || "") +
+    (g.media ? "Медиа: " + mediaLabel(g.media.type) + "\n" : "") +
     "Число участников только на кнопке и растёт само.\n\n" +
     "Для канала: /publish_channel @твой_канал"
   );
@@ -717,49 +898,29 @@ bot.command("publish_channel", adminOnly(async (ctx) => {
   if (!g) return ctx.reply("Розыгрышей пока нет. Создай через /new");
   if (!botUsername) return ctx.reply("Бот не определил username. Проверь BOT_TOKEN.");
 
-  const body = postParts(g);
-  const rich = buildRich(body);
-  const plain = buildRichPlain(body);
-
-  let msg = null;
-  let usedPlain = false;
-
-  if (rich.entities.length && !premiumBlocked) {
-    try {
-      msg = await bot.api.sendMessage(channel, rich.text, {
-        entities: rich.entities,
-        reply_markup: channelKeyboard(g)
-      });
-    } catch (e) {
-      const d = String(e.description || e.message || "");
-      console.error("channel premium failed:", d);
-      if (/custom emoji|premium/i.test(d)) premiumBlocked = true;
-    }
+  let res;
+  try {
+    res = await sendPost(channel, g, "channel");
+  } catch (e) {
+    return ctx.reply(
+      "Не смог опубликовать в канал.\n\nПричина Telegram: " +
+      (e.description || e.message || "неизвестно") + "\n\n" +
+      "Проверь:\n" +
+      "1. Бот админ в " + channel + "\n" +
+      "2. Право Post Messages включено\n" +
+      "3. Username канала верный, с @"
+    );
   }
 
-  if (!msg) {
-    usedPlain = true;
-    try {
-      msg = await bot.api.sendMessage(channel, plain, { reply_markup: channelKeyboard(g) });
-    } catch (e) {
-      return ctx.reply(
-        "Не смог опубликовать в канал.\n\nПричина Telegram: " +
-        (e.description || e.message || "неизвестно") + "\n\n" +
-        "Проверь:\n" +
-        "1. Бот админ в " + channel + "\n" +
-        "2. Право Post Messages включено\n" +
-        "3. Username канала верный, с @"
-      );
-    }
-  }
-
-  g.posts.push({ chat_id: channel, message_id: msg.message_id, kind: "channel" });
+  g.posts.push({ chat_id: channel, message_id: res.message_id, kind: "channel" });
   save();
 
   await ctx.reply(
     "Опубликовано в " + channel + "\nID: " + g.id + "\n" +
-    (usedPlain ? "Премиум-эмодзи в канал Telegram не пускает — поставил обычные.\n" : "") +
-    "\nСсылка кнопки: " + directLink(g.id)
+    (g.media ? "Медиа: " + mediaLabel(g.media.type) + "\n" : "") +
+    (res.note || "") +
+    "Премиум-эмодзи в канал Telegram не пускает — там обычные.\n\n" +
+    "Ссылка кнопки: " + directLink(g.id)
   );
 }));
 
@@ -790,8 +951,9 @@ bot.command("stats", adminOnly(async (ctx) => {
 
   const text = list.slice(0, 10).map((g) => {
     const st = g.status === "active" ? "идёт" : "завершён";
+    const md = g.media ? " | " + mediaLabel(g.media.type) : "";
     return "• " + g.title + " (" + g.id + ")\n  реально: " + g.participants.length +
-      " | на кнопке: " + g.displayCount + " | " + st;
+      " | на кнопке: " + g.displayCount + " | " + st + md;
   }).join("\n\n");
 
   await ctx.reply("Статистика:\n\n" + text);
@@ -866,6 +1028,43 @@ setInterval(() => {
     }
   }
 }, 30000);
+
+/* ================================================================
+   БЛОК 13.5. ПРИЁМ МЕДИА НА ШАГЕ 4/6
+   Ловим фото / GIF / видео / файл-картинку от админа.
+   Стоит ДО обработчика текста, чтобы не мешать ему.
+   ================================================================ */
+bot.on(
+  ["message:photo", "message:animation", "message:video", "message:document"],
+  async (ctx, next) => {
+    if (!isAdmin(ctx)) return await next();
+
+    const w = wizard.get(ctx.from.id);
+
+    // Медиа принимаем только на шаге media.
+    if (!w || w.step !== "media") {
+      await ctx.reply(
+        "Медиа можно прислать только на шаге 4/6 при создании розыгрыша.\n" +
+        "Начни: /new"
+      ).catch(() => {});
+      return;
+    }
+
+    const found = detectMedia(ctx.message);
+    if (!found) {
+      return ctx.reply(
+        "Это не фото, не GIF и не видео.\n\n" +
+        "Пришли картинку, гифку или видео.\n" +
+        "Или напиши - чтобы пропустить."
+      );
+    }
+
+    w.draft.media = found;
+    w.step = "displayCount";
+    await ctx.reply("Принято: " + mediaLabel(found.type) + ". Оно будет над текстом поста.");
+    return askStep(ctx, "displayCount");
+  }
+);
 
 /* ================================================================
    БЛОК 14. СБОР ПРЕМИУМ-ЭМОДЗИ ИЗ СООБЩЕНИЙ АДМИНА
@@ -943,8 +1142,22 @@ bot.on("message:text", async (ctx, next) => {
       const prizes = text.split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 20);
       if (!prizes.length) return ctx.reply("Нужен хотя бы один приз:");
       w.draft.prizes = prizes;
-      w.step = "displayCount";
-      return askStep(ctx, "displayCount");
+      w.step = "media";
+      return askStep(ctx, "media");
+    }
+
+    // НОВЫЙ ШАГ: медиа можно пропустить словом.
+    if (w.step === "media") {
+      if (isSkip(text)) {
+        w.draft.media = null;
+        w.step = "displayCount";
+        await ctx.reply("Хорошо, без медиа.");
+        return askStep(ctx, "displayCount");
+      }
+      return ctx.reply(
+        "На этом шаге пришли фото, GIF или видео.\n\n" +
+        "Чтобы пропустить — напиши: -"
+      );
     }
 
     if (w.step === "displayCount") {
@@ -969,6 +1182,7 @@ bot.on("message:text", async (ctx, next) => {
         title: w.draft.title,
         description: w.draft.description,
         prizes: w.draft.prizes,
+        media: w.draft.media || null,
         displayCount: w.draft.displayCount,
         createdAt: now,
         deadline: h > 0 ? now + Math.round(h * 3600000) : null,
@@ -981,7 +1195,8 @@ bot.on("message:text", async (ctx, next) => {
       wizard.delete(ctx.from.id);
 
       return ctx.reply(
-        "Готово! Розыгрыш создан.\n\nID: " + id + "\nНазвание: " + w.draft.title + "\n\n" +
+        "Готово! Розыгрыш создан.\n\nID: " + id + "\nНазвание: " + w.draft.title + "\n" +
+        "Медиа: " + (w.draft.media ? mediaLabel(w.draft.media.type) : "нет") + "\n\n" +
         "/publish_channel @твой_канал — пост в канал\n" +
         "/publish — пост сюда\n" +
         "/link — ссылка"
